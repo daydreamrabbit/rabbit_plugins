@@ -63,7 +63,7 @@ from flask import g, has_request_context, request, session
 from plugins.metadata.base import BaseMetadataProvider
 from .provider_search import SOURCE_KINDS, SOURCE_LABELS, NOVEL_GENRES, search_novelpia_author, search as search_additional_provider
 
-PLUGIN_VERSION = '5.1.25'
+PLUGIN_VERSION = '5.1.26'
 REQUIRED_CORE_COMMIT = '9ba7c93'
 SERIES_TYPES_BY_LIBRARY = {
     'manga': {'manga', 'manhwa', 'manhua', 'oel'},
@@ -1081,6 +1081,40 @@ def _join_links(*values):
             if item and item not in result:
                 result.append(item)
     return ', '.join(result)
+
+
+def _mangabaka_series_ids(value):
+    """Extract explicit Series DB IDs from saved MangaBaka links."""
+    if isinstance(value, (list, tuple)):
+        links = value
+    else:
+        raw = str(value or '').strip()
+        try:
+            decoded = json.loads(raw)
+        except (TypeError, ValueError):
+            decoded = None
+        links = decoded if isinstance(decoded, list) else re.split(r'[,;|\n]', raw)
+
+    result = []
+    for raw_link in links:
+        link = html_lib.unescape(str(raw_link or '').strip())
+        if not link:
+            continue
+        if link.startswith('//'):
+            link = 'https:' + link
+        elif not re.match(r'^[a-z][a-z0-9+.-]*://', link, re.IGNORECASE):
+            link = 'https://' + link.lstrip('/')
+        parsed = urlparse(link)
+        host = (parsed.hostname or '').casefold().removeprefix('www.')
+        if host != 'mangabaka.org' and not host.endswith('.mangabaka.org'):
+            continue
+        for segment in reversed([part for part in parsed.path.split('/') if part]):
+            if re.fullmatch(r'\d+', segment):
+                series_id = int(segment)
+                if series_id > 0 and series_id not in result:
+                    result.append(series_id)
+                break
+    return result
 
 
 def _link_provider(value):
@@ -6947,7 +6981,7 @@ class RabbitPluginsMetadataProvider(BaseMetadataProvider):
         content_kind_sql = _optional_column_sql(gateway, 'libraries', 'l', 'content_kind')
         target = gateway.fetch_one(
             'SELECT b.id, b.series_name, b.series_alias, ' + localized_series_sql + ' AS localized_series, '
-            'b.library_id, ' + content_kind_sql + ' AS content_kind, b.author, b.genre, b.tags, b.books_lv, '
+            'b.link, b.library_id, ' + content_kind_sql + ' AS content_kind, b.author, b.genre, b.tags, b.books_lv, '
             'b.file_path, b.file_format, b.file_mtime, b.file_size, ' + adult_detail_sql + ' FROM books b '
             'LEFT JOIN libraries l ON l.id = b.library_id '
             'WHERE b.id = ? AND COALESCE(b.is_deleted, 0) = 0' + permission,
@@ -7541,6 +7575,29 @@ class RabbitPluginsMetadataProvider(BaseMetadataProvider):
                 native_matches = {}
                 title_matches = {}
                 localized_key = _title_key(target.get('localized_series'))
+                linked_matches = {}
+                linked_series_ids = _mangabaka_series_ids(target.get('link'))
+                if linked_series_ids:
+                    placeholders = ','.join('?' for _ in linked_series_ids)
+                    rows = db.execute(
+                        'SELECT id, series_type, native_title, native_key, ko_titles, manga_updates_id, native_titles '
+                        'FROM series_lookup WHERE id IN (' + placeholders + ')', tuple(linked_series_ids))
+                    for row in rows:
+                        candidate = dict(row)
+                        korean_keys = {_series_title_key(title)
+                                       for title in _korean_titles(candidate['ko_titles'], None)}
+                        native_keys = {_title_key(title) for title in _series_native_titles(candidate)}
+                        matches_title = bool(local_title_keys & korean_keys)
+                        matches_native = bool(localized_key and localized_key in native_keys)
+                        # An explicit Series DB URL identifies the source row
+                        # even when an artbook is stored in a manga library.
+                        # Check its saved title too, so a stale URL cannot
+                        # silently attach another work's relations.
+                        identity_matches = (
+                            matches_title and (not localized_key or matches_native)
+                        ) or (matches_native and not local_title_keys)
+                        if identity_matches:
+                            linked_matches[candidate['id']] = candidate
                 if localized_key:
                     rows = db.execute(
                         'SELECT s.id, s.series_type, s.native_title, s.native_key, s.ko_titles, s.manga_updates_id, s.native_titles '
@@ -7571,7 +7628,8 @@ class RabbitPluginsMetadataProvider(BaseMetadataProvider):
                 exact_native_title_matches = [row for row in matched_by_title
                     if localized_key
                     and localized_key in {_title_key(title) for title in _series_native_titles(row)}]
-                source_matches = exact_native_title_matches or matched_by_title or native_title_matches
+                source_matches = (list(linked_matches.values()) or exact_native_title_matches
+                                  or matched_by_title or native_title_matches)
         except (OSError, sqlite3.Error, ValueError, TypeError):
             source_matches = []
         if not source_matches:
