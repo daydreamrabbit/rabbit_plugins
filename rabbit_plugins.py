@@ -63,7 +63,7 @@ from flask import g, has_request_context, request, session
 from plugins.metadata.base import BaseMetadataProvider
 from .provider_search import SOURCE_KINDS, SOURCE_LABELS, NOVEL_GENRES, search_novelpia_author, search as search_additional_provider
 
-PLUGIN_VERSION = '5.1.26'
+PLUGIN_VERSION = '5.1.27'
 REQUIRED_CORE_COMMIT = '9ba7c93'
 SERIES_TYPES_BY_LIBRARY = {
     'manga': {'manga', 'manhwa', 'manhua', 'oel'},
@@ -7103,11 +7103,20 @@ class RabbitPluginsMetadataProvider(BaseMetadataProvider):
                     (str(item.get('publication_status') or '').strip()
                      for item in volume_metadata if str(item.get('publication_status') or '').strip()),
                     '')
-            from services.series_coverage import resolve_status_label
-            comicinfo['publication_status_label'] = resolve_status_label(
-                files, publication_status, book_count=len(files))
-            if comicinfo['publication_status_label'] == '알 수 없음':
+            # The shared coverage helper is optional.  Newer BookOasis cores
+            # provide it, while older/official cores do not.  Keep the detail
+            # endpoint usable without turning the relation/recommendation
+            # payload into a 500 response; the detail UI will use its local
+            # status fallback when this helper is unavailable.
+            try:
+                from services.series_coverage import resolve_status_label
+            except ImportError:
                 comicinfo['publication_status_label'] = ''
+            else:
+                comicinfo['publication_status_label'] = resolve_status_label(
+                    files, publication_status, book_count=len(files))
+                if comicinfo['publication_status_label'] == '알 수 없음':
+                    comicinfo['publication_status_label'] = ''
             visible_files = []
             for row, info in zip(files, volume_metadata):
                 item = {key: row[key] for key in (
