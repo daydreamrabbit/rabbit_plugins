@@ -68,6 +68,8 @@
     { key: 'metadata_overwrite_kinds', list: '#rabbit-metadata-overwrite-kinds', setting: '.rabbit-overwrite-kind-setting', toggle: 'metadata_overwrite' },
     { key: 'metadata_cover_overwrite_kinds', list: '#rabbit-metadata-cover-overwrite-kinds', setting: '.rabbit-cover-overwrite-kind-setting', toggle: 'metadata_cover_overwrite' },
   ];
+  const kindDefaultsVersionInput = root.querySelector('[name="metadata_kind_defaults_version"]');
+  const migrateWebnovelDefaults = (Number(savedConfig.metadata_kind_defaults_version) || 0) < 1;
   const kindPattern = /^[a-z][a-z0-9_-]{0,23}$/;
   const syncChoiceState = input => {
     const label = input.closest('label');
@@ -129,7 +131,10 @@
       input.type = 'checkbox';
       input.dataset.metadataKindInput = group.key;
       input.dataset.metadataKindCode = kind.code;
-      input.checked = !hasConfiguredKinds(group) || configuredKinds(group).includes(kind.code);
+      const selectedKinds = configuredKinds(group);
+      const addWebnovelDefault = migrateWebnovelDefaults
+        && kind.code === 'webnovel' && selectedKinds.includes('novel');
+      input.checked = !hasConfiguredKinds(group) || selectedKinds.includes(kind.code) || addWebnovelDefault;
       input.addEventListener('click', event => {
         const inputs = [...list.querySelectorAll('[data-metadata-kind-input]')];
         const currentIndex = inputs.indexOf(input);
@@ -173,6 +178,9 @@
         kinds.push({ code: 'unspecified', name: '미지정' });
       }
       kindGroups.forEach(group => renderKindGroup(group, kinds));
+      if (kindDefaultsVersionInput && kinds.some(kind => String(kind?.code || '').trim().toLowerCase() === 'webnovel')) {
+        kindDefaultsVersionInput.value = '1';
+      }
       syncKindAvailability();
     } catch (error) {
       console.warn(`[${pluginId}] 라이브러리 속성 목록을 불러오지 못했습니다.`, error);

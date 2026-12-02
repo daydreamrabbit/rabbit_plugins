@@ -240,6 +240,11 @@
     return metadataNumber(book, 'number') || metadataNumber(book, 'chapter_number');
   }
 
+  function isWebNovelKind() {
+    const kind = String(contentKind || '').trim().toLocaleLowerCase().replace(/[\s_-]+/g, '');
+    return kind === 'webnovel' || kind === '웹소설';
+  }
+
   function numberText(value) {
     return Number.isInteger(Number(value)) ? String(Number(value)) : String(value);
   }
@@ -277,6 +282,43 @@
 
   function uniqueChapterNumbers() {
     return [...new Set(books.map(chapterNumber).filter((value) => value > 0))].sort((a, b) => a - b);
+  }
+
+  function webNovelEpisodeCount() {
+    const ranges = [];
+    for (const book of books) {
+      const names = [book?.file_path, book?.file_name, book?.filename, book?.title_alias, book?.title]
+        .map((value) => String(value || '').replace(/\\/g, '/').split('/').pop() || '')
+        .filter(Boolean);
+      for (const name of names) {
+        const base = name.replace(/\.(?:txt|epub|pdf|html?|mobi|azw3?)$/iu, '').trim();
+        const match = base.match(/(?:^|[^\d])(\d{1,7})\s*[-~～–—−]\s*(\d{1,7})(?:\s*(?:화|회))?(?:\s*(?:\([^)]*\)|\[[^\]]*\]|【[^】]*】))*\s*$/u);
+        if (!match) continue;
+        const start = Number(match[1]);
+        const end = Number(match[2]);
+        if (start > 0 && end >= start && end <= 1000000) ranges.push([start, end]);
+        break;
+      }
+    }
+
+    const chapters = uniqueChapterNumbers();
+    if (!ranges.length) return chapters.length || null;
+    ranges.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+    let count = 0;
+    let start = ranges[0][0];
+    let end = ranges[0][1];
+    const covered = (chapter) => ranges.some(([from, to]) => chapter >= from && chapter <= to);
+    for (const [nextStart, nextEnd] of ranges.slice(1)) {
+      if (nextStart > end + 1) {
+        count += end - start + 1;
+        start = nextStart;
+        end = nextEnd;
+      } else {
+        end = Math.max(end, nextEnd);
+      }
+    }
+    count += end - start + 1;
+    return count + chapters.filter((chapter) => !covered(chapter)).length;
   }
 
   function chapterCoverage() {
@@ -670,7 +712,7 @@
       .map((token) => token.trim().toLocaleLowerCase().replace(/\s+/g, ''))
       .filter(Boolean);
     const kind = String(contentKind || '').trim().toLocaleLowerCase().replace(/\s+/g, '');
-    const lightNovel = ['novel', '라노벨', '라이트노벨'].includes(kind)
+    const lightNovel = isWebNovelKind() || ['novel', '라노벨', '라이트노벨'].includes(kind)
       || genreTokens.some((token) => token.endsWith('라이트노벨') || token.endsWith('라노벨') || token.includes('lightnovel'));
     const adultGenre = genreTokens.some((token) => ['성인', 'adult', 'adultonly', 'r18', 'r18+'].includes(token));
     if (lightNovel && adultGenre) {
@@ -694,7 +736,7 @@
         .map((token) => token.trim().toLocaleLowerCase().replace(/\s+/g, ''));
       const lightNovel = ['novel', '라노벨', '라이트노벨'].includes(kind)
         || genreTokens.some((token) => token.endsWith('라이트노벨') || token.endsWith('라노벨') || token.includes('lightnovel'));
-      return { kind: 'manga', label: lightNovel ? '성인라노벨' : '성인망가' };
+      return { kind: 'manga', label: isWebNovelKind() ? '성인웹소설' : lightNovel ? '성인라노벨' : '성인망가' };
     }
     if (/15세|15\+|ma15|m15|청소년/.test(compact) || Number(rating?.level) === 15) {
       return { kind: 'teen', label: '15세 이용가' };
@@ -1493,16 +1535,23 @@
     // Holdings count is the number of owned files (including 00권 and files
     // without a parsed volume number). Keep unique numbered volumes separate
     // for publication coverage and missing-volume status.
-    const holdingsCount = hasVolumesAndChapters ? groups.length : media ? (count > 0 ? count : books.length) : books.length;
+    const webNovelHoldingsCount = isWebNovelKind() ? webNovelEpisodeCount() : null;
+    const holdingsCount = isWebNovelKind() && webNovelHoldingsCount != null
+      ? webNovelHoldingsCount
+      : hasVolumesAndChapters ? groups.length : media ? (count > 0 ? count : books.length) : books.length;
     const pureVolumes = !media && !onlyChapters && !hasVolumesAndChapters;
     const explicitStatus = String(meta.publication_status_label || '').trim();
     const hasExplicitStatus = explicitStatus && explicitStatus !== '알 수 없음';
-    const countLabel = onlyChapters
+    const countLabel = isWebNovelKind()
+      ? '보유 회차'
+      : onlyChapters
       ? '총화수'
       : type === 'audiobook' ? '트랙 수' : type === 'video' ? '에피소드 수' : '보유 권수';
     const rows = [];
     if (books.length < 2) rows.push(['파일포맷', formats.join(' / ') || '—']);
-    if (!onlyChapters && (media || !isStandalone())) rows.push([countLabel, String(holdingsCount)]);
+    if ((isWebNovelKind() || !onlyChapters) && (media || !isStandalone() || isWebNovelKind())) {
+      rows.push([countLabel, String(holdingsCount)]);
+    }
     const chapters = Number(meta.manual_chapter_count || (['완결', '연재중단'].includes(explicitStatus) ? meta.publication_coverage?.total : 0) || 0);
     if (Number.isInteger(chapters) && chapters > 0) {
       rows.push(['회차 수', String(chapters)]);
@@ -1637,7 +1686,8 @@
     const labels = { series_db: '데이터베이스', ridi: '리디', naver: '네이버시리즈', naver_webtoon: '네이버웹툰', kyobo: '교보문고', yes24: '예스24', kakao_webtoon: '카카오웹툰', kakaopage: '카카오페이지', munpia: '문피아', novelpia: '노벨피아' };
     const selected = metadataSources;
     target.replaceChildren(...Object.entries(labels).filter(([key]) => {
-      const kind = ({'소설':'novel','라노벨':'novel','라이트노벨':'novel','웹툰':'manhwa'})[contentKind] || contentKind;
+      const rawKind = String(contentKind || '').trim().toLocaleLowerCase();
+      const kind = ({'소설':'novel','라노벨':'novel','라이트노벨':'novel','웹소설':'novel','webnovel':'novel','web_novel':'novel','web novel':'novel','웹툰':'manhwa'})[rawKind] || rawKind;
       return ['naver_webtoon','kakao_webtoon'].includes(key) ? kind === 'manhwa'
         : key === 'kakaopage' ? ['novel', 'manhwa'].includes(kind)
         : ['munpia','novelpia'].includes(key) ? kind === 'novel' : true;

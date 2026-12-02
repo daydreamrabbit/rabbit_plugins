@@ -69,6 +69,7 @@ SERIES_TYPES_BY_LIBRARY = {
     'manga': {'manga', 'manhwa', 'manhua', 'oel'},
     'manhwa': {'manga', 'manhwa', 'manhua', 'oel'},
     'novel': {'novel'},
+    'webnovel': {'novel'},
     'book': {'other'},
 }
 RELATION_FIELDS = {
@@ -557,7 +558,7 @@ def _metadata_source_supports_kind(source, content_kind):
 def _metadata_content_kind(value):
     """Normalize core/custom library labels before choosing provider tabs."""
     text = str(value or '').strip().casefold()
-    if text in ('novel', '소설', '라노벨', '라이트노벨', '웹소설'):
+    if text in ('novel', '소설', '라노벨', '라이트노벨', '웹소설', 'webnovel', 'web_novel', 'web novel'):
         return 'novel'
     if text in ('manga', '만화', 'comic', 'comics'):
         return 'manga'
@@ -716,7 +717,7 @@ def _metadata_candidate_author(candidate):
 def _metadata_book_type_value(value):
     """Normalize a media type supplied by an older core/detail bundle."""
     text = str(value or '').strip().casefold()
-    if text in ('novel', '소설', '라노벨', '라이트노벨', '웹소설'):
+    if text in ('novel', '소설', '라노벨', '라이트노벨', '웹소설', 'webnovel', 'web_novel', 'web novel'):
         return 'novel'
     if text in ('webtoon', '웹툰'):
         return 'webtoon'
@@ -877,7 +878,13 @@ def _metadata_cover_enabled(config, content_kind):
     kind = str(content_kind or 'unspecified').strip().casefold()
     if not METADATA_COVER_KIND_PATTERN.fullmatch(kind):
         kind = 'unspecified'
-    return kind in selected
+    if kind in selected:
+        return True
+    try:
+        defaults_version = int(config.get('metadata_kind_defaults_version') or 0)
+    except (TypeError, ValueError):
+        defaults_version = 0
+    return kind == 'webnovel' and defaults_version < 1 and 'novel' in selected
 
 
 def _metadata_kind_enabled(config, key, content_kind, default=True):
@@ -893,7 +900,13 @@ def _metadata_kind_enabled(config, key, content_kind, default=True):
     kind = str(content_kind or 'unspecified').strip().casefold()
     if not METADATA_COVER_KIND_PATTERN.fullmatch(kind):
         kind = 'unspecified'
-    return kind in selected
+    if kind in selected:
+        return True
+    try:
+        defaults_version = int(config.get('metadata_kind_defaults_version') or 0)
+    except (TypeError, ValueError):
+        defaults_version = 0
+    return kind == 'webnovel' and defaults_version < 1 and 'novel' in selected
 
 
 def _metadata_overwrite_enabled(config, content_kind):
@@ -911,10 +924,17 @@ def _metadata_overwrite_kinds(config):
         return None
     raw = config.get('metadata_overwrite_kinds')
     values = raw if isinstance(raw, (list, tuple)) else str(raw or '').replace(';', ',').split(',')
-    return {
+    selected = {
         str(item).strip().casefold() for item in values
         if METADATA_COVER_KIND_PATTERN.fullmatch(str(item).strip().casefold())
     }
+    try:
+        defaults_version = int(config.get('metadata_kind_defaults_version') or 0)
+    except (TypeError, ValueError):
+        defaults_version = 0
+    if defaults_version < 1 and 'novel' in selected:
+        selected.add('webnovel')
+    return selected
 
 
 def _metadata_manual_overwrite_enabled(config):
@@ -4069,12 +4089,13 @@ class RabbitPluginsMetadataProvider(BaseMetadataProvider):
         {'key': 'metadata_search_remove_keywords', 'label': '검색에서 제거할 키워드', 'type': 'text', 'default': ''},
         {'key': 'metadata_search_keep_keywords', 'label': '검색에서 특별제외할 키워드', 'type': 'text', 'default': ''},
         {'key': 'metadata_collect_cover', 'label': '웹툰 표지 가져오기', 'type': 'checkbox', 'default': True},
-        {'key': 'metadata_cover_kinds', 'label': '표지를 가져올 자료 유형', 'type': 'text', 'default': 'manga,novel,manhwa,unspecified'},
+        {'key': 'metadata_cover_kinds', 'label': '표지를 가져올 자료 유형', 'type': 'text', 'default': 'manga,novel,webnovel,manhwa,unspecified'},
         {'key': 'metadata_manual_overwrite', 'label': '수동 메타데이터 적용 시 기존 값 덮어쓰기', 'type': 'checkbox', 'default': False},
         {'key': 'metadata_overwrite', 'label': '기존 메타데이터 덮어쓰기', 'type': 'checkbox', 'default': False},
         {'key': 'metadata_overwrite_kinds', 'label': '기존 메타데이터 덮어쓰기 자료 유형', 'type': 'text', 'default': ''},
         {'key': 'metadata_cover_overwrite', 'label': '기존 표지 덮어쓰기', 'type': 'checkbox', 'default': False},
         {'key': 'metadata_cover_overwrite_kinds', 'label': '기존 표지 덮어쓰기 자료 유형', 'type': 'text', 'default': ''},
+        {'key': 'metadata_kind_defaults_version', 'label': '자료 유형 기본값 버전', 'type': 'text', 'default': '0'},
     ]
     detail_view = {'title': 'Rabbit Plugins · 상세페이지', 'sessions': ['general', 'adult', 'audiobook', 'video'], 'initial_data_mode': 'files'}
     rating_widget = {'title': '성인도서 별점', 'order': 10, 'sessions': ['adult']}
