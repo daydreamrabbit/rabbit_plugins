@@ -63,7 +63,7 @@ from flask import g, has_request_context, request, session
 from plugins.metadata.base import BaseMetadataProvider
 from .provider_search import SOURCE_KINDS, SOURCE_LABELS, NOVEL_GENRES, search_novelpia_author, search as search_additional_provider
 
-PLUGIN_VERSION = '5.1.27'
+PLUGIN_VERSION = '5.1.29'
 REQUIRED_CORE_COMMIT = '9ba7c93'
 SERIES_TYPES_BY_LIBRARY = {
     'manga': {'manga', 'manhwa', 'manhua', 'oel'},
@@ -7173,6 +7173,19 @@ class RabbitPluginsMetadataProvider(BaseMetadataProvider):
             for key in ('start', 'end'):
                 if key in stored_dates:
                     publication_dates[key] = _metadata_date(stored_dates.get(key))
+            # Web novels can be stored as one TXT for the complete work, with
+            # its chapter range in the filename and the series start date in
+            # info.yaml. Such a file is numbered as the final chapter rather
+            # than chapter 1, so the per-volume date rule above cannot select
+            # its release_date as the series start.
+            if (not publication_dates.get('start')
+                    and str(target.get('content_kind') or '').strip().casefold() == 'webnovel'):
+                start_dates = sorted(
+                    date for row in files
+                    if (date := _metadata_date(row.get('release_date')))
+                )
+                if start_dates:
+                    publication_dates['start'] = start_dates[0]
             # 기존 저장 API의 WHERE series_name 범위와 일치시킨다(삭제 표시 행도 포함).
             scope = gateway.fetch_one(
                 'SELECT COUNT(*) AS books, COUNT(DISTINCT library_id) AS libraries FROM books WHERE series_name = ?',
