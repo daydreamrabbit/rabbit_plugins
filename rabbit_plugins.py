@@ -63,7 +63,7 @@ from flask import g, has_request_context, request, session
 from plugins.metadata.base import BaseMetadataProvider
 from .provider_search import SOURCE_KINDS, SOURCE_LABELS, NOVEL_GENRES, search_novelpia_author, search as search_additional_provider
 
-PLUGIN_VERSION = '5.1.29'
+PLUGIN_VERSION = '5.1.30'
 REQUIRED_CORE_COMMIT = '9ba7c93'
 SERIES_TYPES_BY_LIBRARY = {
     'manga': {'manga', 'manhwa', 'manhua', 'oel'},
@@ -6390,7 +6390,26 @@ class RabbitPluginsMetadataProvider(BaseMetadataProvider):
         applied, message = self._apply_metadata(
             gateway, book_id, merged, config, manual=True,
             preserve_existing=True)
-        return {'success': applied, 'message': message}
+        result = {'success': applied, 'message': message}
+        if not applied:
+            result['error'] = message
+            retryable = bool(
+                collection_history.priority_failed.get()
+                or collection_history.fetch_failed.get()
+                or '요청 제한 대기 중' in str(message or '')
+            )
+            if retryable:
+                retry_message = (
+                    '우선 제공처 조회가 일시 지연되어 적용을 보류했습니다. '
+                    '기존 메타데이터와 보류 항목은 유지했습니다. 잠시 후 다시 시도해 주세요.'
+                )
+                result.update({
+                    'error': retry_message,
+                    'message': retry_message,
+                    'retryable': True,
+                    'error_code': 'provider_deferred',
+                })
+        return result
 
     def _queue_auto_collect(self, db_type, payload):
         config = self.get_plugin_config(db_type, {}) or {}
