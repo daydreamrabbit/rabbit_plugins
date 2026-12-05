@@ -63,7 +63,7 @@ from flask import g, has_request_context, request, session
 from plugins.metadata.base import BaseMetadataProvider
 from .provider_search import SOURCE_KINDS, SOURCE_LABELS, NOVEL_GENRES, search_novelpia_author, search as search_additional_provider
 
-PLUGIN_VERSION = '5.1.31'
+PLUGIN_VERSION = '5.1.32'
 REQUIRED_CORE_COMMIT = '9ba7c93'
 SERIES_TYPES_BY_LIBRARY = {
     'manga': {'manga', 'manhwa', 'manhua', 'oel'},
@@ -7311,7 +7311,7 @@ class RabbitPluginsMetadataProvider(BaseMetadataProvider):
                 'SELECT COUNT(*) AS books, COUNT(DISTINCT library_id) AS libraries FROM books WHERE series_name = ?',
                 (target['series_name'],)) if admin else None
             return {
-                'success': True, 'files': visible_files, 'comicinfo': comicinfo,
+                'success': True, 'db_type': db_type, 'files': visible_files, 'comicinfo': comicinfo,
                 'series_name': target['series_name'],
                 'localized_series': localized_series, 'publication_dates': publication_dates,
                 'adult_detail': {key: target.get(key) or '' for key in ('teams', 'locations', 'characters')}

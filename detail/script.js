@@ -68,7 +68,9 @@
     'main_story', 'original', 'prequel', 'sequel', 'spin_off', 'side_story',
     'alternative', 'adaptation', 'other',
   ]);
-  let type = context.type || 'general';
+  const supportedLibraryTypes = ['general', 'adult', 'audiobook', 'video'];
+  const contextType = String(context.type || '').trim().toLowerCase();
+  let type = supportedLibraryTypes.includes(contextType) ? contextType : 'general';
   let media = type === 'audiobook' || type === 'video';
   let unit = type === 'audiobook' ? '트랙' : type === 'video' ? '편' : '권';
   let libraryName = '';
@@ -130,8 +132,8 @@
   // The bundle is evaluated before the state module import resolves. Use the
   // type supplied by the core to render the first useful frame synchronously;
   // this prevents the detail container from appearing as an empty page.
-  if (['general', 'adult', 'audiobook', 'video'].includes(context.type)) {
-    type = context.type;
+  if (supportedLibraryTypes.includes(contextType)) {
+    type = contextType;
     media = type === 'audiobook' || type === 'video';
     unit = type === 'audiobook' ? '트랙' : type === 'video' ? '편' : '권';
   }
@@ -4721,6 +4723,10 @@
     try {
       const data = preparedData || await request(apiUrl('files'));
       if (!root.isConnected || sequence !== detailDataSequence) return;
+      const responseType = String(data.db_type || type).trim().toLowerCase();
+      if (responseType !== type) {
+        throw new Error('서재 유형이 다른 상세 응답을 받았습니다. 화면을 새로고침해 주세요.');
+      }
       summaryHtmlEnabled = data.support_summary_html === true;
       const graphSettings={enabled:data.relation_graph_enabled!==false,mobileEnabled:data.relation_graph_mobile_enabled!==false,recommendationsEnabled:data.recommendation_graph_enabled!==false,motionEnabled:data.relation_graph_motion_enabled!==false};
       const graphSettingsChanged=!relationGraphSettings || graphSettings.enabled!==relationGraphSettings.enabled || graphSettings.mobileEnabled!==relationGraphSettings.mobileEnabled || graphSettings.recommendationsEnabled!==relationGraphSettings.recommendationsEnabled || graphSettings.motionEnabled!==relationGraphSettings.motionEnabled;
@@ -4742,9 +4748,9 @@
       }
       if ((data.files || []).some((file) => file.release_date)) manualEmptyFields.delete('release_date');
       canDownload = data.can_download !== false;
-      const currentBooks = new Map(books.map((book) => [Number(book.id), book]));
+      const currentBooks = new Map(books.map((book) => [`${type}:${Number(book.id)}`, book]));
       for (const file of data.files || []) {
-        const book = currentBooks.get(Number(file.id));
+        const book = currentBooks.get(`${responseType}:${Number(file.id)}`);
         if (!book) continue;
         if (file.file_path) book.file_path = file.file_path;
         if (file.file_format) book.file_format = file.file_format;
@@ -5042,8 +5048,11 @@
   try {
     const { state } = await import('/static/js/state.js');
     if (!root.isConnected) return;
-    type = state.currentLibraryType;
-    if (!['general', 'adult', 'audiobook', 'video'].includes(type)) throw new Error('지원하지 않는 서재 유형입니다.');
+    // The detail context belongs to the clicked book. Global library state may
+    // lag behind navigation, and IDs can overlap between general/adult DBs.
+    // Use global state only for legacy contexts that omitted their DB type.
+    if (!contextType) type = String(state.currentLibraryType || '').trim().toLowerCase();
+    if (!supportedLibraryTypes.includes(type)) throw new Error('지원하지 않는 서재 유형입니다.');
     media = type === 'audiobook' || type === 'video';
     unit = type === 'audiobook' ? '트랙' : type === 'video' ? '편' : '권';
     if (media) meta.isbn = meta.web_id || '';
