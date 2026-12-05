@@ -961,11 +961,76 @@
     poll();
   }
 
-  function apiUrl(mode) {
+  function apiUrl(mode, dbType = type) {
     const bookId = media ? meta.id : books[0]?.id;
-    const params = new URLSearchParams({ type, book_id: String(bookId || ''), mode, limit: '18' });
+    const params = new URLSearchParams({ type: dbType, book_id: String(bookId || ''), mode, limit: '18' });
+    const expectedSeriesName = String(context.seriesName || meta.series_name || '').trim();
+    const expectedLibraryId = context.libraryId ?? libraryId;
+    if (expectedSeriesName) params.set('expected_series_name', expectedSeriesName);
+    if (Number.isSafeInteger(Number(expectedLibraryId)) && Number(expectedLibraryId) > 0) {
+      params.set('expected_library_id', String(expectedLibraryId));
+    }
     if (mode === 'discovery') params.set('graph', '1');
     return '/api/media/dashboard/widgets/' + encodeURIComponent(pluginId) + '/data?' + params;
+  }
+
+  function fileNameIdentity(path) {
+    const name = String(path || '').replace(/\\/g, '/').split('/').filter(Boolean).pop() || '';
+    return name.normalize('NFKC').trim().toLocaleLowerCase();
+  }
+
+  function validateDetailData(data, requestedType) {
+    const responseType = String(data.db_type || requestedType).trim().toLowerCase();
+    if (responseType !== requestedType) {
+      throw new Error('서재 유형이 다른 상세 응답을 받았습니다.');
+    }
+    const expectedSeriesName = String(context.seriesName || meta.series_name || '').trim().normalize('NFKC');
+    const responseSeriesName = String(data.series_name || '').trim().normalize('NFKC');
+    if (expectedSeriesName && responseSeriesName && expectedSeriesName !== responseSeriesName) {
+      throw new Error('선택한 작품과 다른 시리즈의 상세 응답을 받았습니다.');
+    }
+    const expectedLibraryId = context.libraryId ?? libraryId;
+    const normalizedExpectedLibraryId = Number(expectedLibraryId);
+    const normalizedResponseLibraryId = Number(data.library_id);
+    if (Number.isSafeInteger(normalizedExpectedLibraryId) && normalizedExpectedLibraryId > 0
+        && Number.isSafeInteger(normalizedResponseLibraryId)
+        && normalizedExpectedLibraryId !== normalizedResponseLibraryId) {
+      throw new Error('선택한 작품과 다른 서재의 상세 응답을 받았습니다.');
+    }
+
+    const currentBooks = new Map(books.map((book) => [Number(book.id), book]));
+    let matchedFileCount = 0;
+    for (const file of data.files || []) {
+      const book = currentBooks.get(Number(file.id));
+      if (!book) continue;
+      matchedFileCount += 1;
+      const coreFileName = fileNameIdentity(book.file_path);
+      const responseFileName = fileNameIdentity(file.file_path);
+      if (!coreFileName || !responseFileName || coreFileName !== responseFileName) {
+        throw new Error('같은 도서 ID에 다른 파일이 연결된 응답을 받았습니다.');
+      }
+    }
+    if (currentBooks.size && !matchedFileCount) {
+      throw new Error('선택한 책 ID가 상세 응답의 파일 목록에 없습니다.');
+    }
+    return data;
+  }
+
+  function isDetailIdentityMismatch(error) {
+    return /다른 상세 응답|다른 시리즈|다른 서재|다른 파일|책 ID가 상세 응답/.test(String(error?.message || ''));
+  }
+
+  async function requestVerifiedDetailData(preparedData = null) {
+    const requestedType = type;
+    try {
+      const data = preparedData || await request(apiUrl('files', requestedType));
+      return { data: validateDetailData(data, requestedType), dbType: requestedType };
+    } catch (error) {
+      if (!isDetailIdentityMismatch(error) || !['general', 'adult'].includes(requestedType)) throw error;
+      const alternateType = requestedType === 'adult' ? 'general' : 'adult';
+      const data = await request(apiUrl('files', alternateType));
+      return { data: validateDetailData(data, alternateType), dbType: alternateType };
+    }
   }
 
   // 추천/관련 작품은 작가·장르·태그·작품 식별 정보가 바뀔 때만 다시
@@ -4721,12 +4786,16 @@
       return true;
     }
     try {
-      const data = preparedData || await request(apiUrl('files'));
+      const verified = await requestVerifiedDetailData(preparedData);
+      const data = verified.data;
       if (!root.isConnected || sequence !== detailDataSequence) return;
-      const responseType = String(data.db_type || type).trim().toLowerCase();
-      if (responseType !== type) {
-        throw new Error('서재 유형이 다른 상세 응답을 받았습니다. 화면을 새로고침해 주세요.');
+      if (verified.dbType !== type) {
+        type = verified.dbType;
+        media = false;
+        unit = '권';
       }
+      const responseType = verified.dbType;
+      const currentBooks = new Map(books.map((book) => [`${type}:${Number(book.id)}`, book]));
       summaryHtmlEnabled = data.support_summary_html === true;
       const graphSettings={enabled:data.relation_graph_enabled!==false,mobileEnabled:data.relation_graph_mobile_enabled!==false,recommendationsEnabled:data.recommendation_graph_enabled!==false,motionEnabled:data.relation_graph_motion_enabled!==false};
       const graphSettingsChanged=!relationGraphSettings || graphSettings.enabled!==relationGraphSettings.enabled || graphSettings.mobileEnabled!==relationGraphSettings.mobileEnabled || graphSettings.recommendationsEnabled!==relationGraphSettings.recommendationsEnabled || graphSettings.motionEnabled!==relationGraphSettings.motionEnabled;
@@ -4748,7 +4817,6 @@
       }
       if ((data.files || []).some((file) => file.release_date)) manualEmptyFields.delete('release_date');
       canDownload = data.can_download !== false;
-      const currentBooks = new Map(books.map((book) => [`${type}:${Number(book.id)}`, book]));
       for (const file of data.files || []) {
         const book = currentBooks.get(`${responseType}:${Number(file.id)}`);
         if (!book) continue;
@@ -5221,14 +5289,14 @@
     observer.observe(container.parentNode || document.body, { childList: true, subtree: true });
 
     bindBookMenu($('.ds-cover'), books[0], true);
-    // Fetch recommendations independently; reveal the header only after the
-    // DB-backed detail data has established labels, filters and permissions.
-    loadDiscovery();
+    // Resolve the DB using the selected book's identity before requesting
+    // recommendations, so duplicate numeric IDs cannot seed the wrong graph.
     const detailDataPromise = detailDataReady ? Promise.resolve(true) : loadDetailData(false);
     const detailLoaded = await detailDataPromise;
     if (!root.isConnected) return;
     if (root.dataset.ready !== 'true') renderHeader();
     root.dataset.ready = 'true';
+    if (detailLoaded) loadDiscovery();
     startMetadataRefresh();
   } catch (error) {
     root.dataset.ready = 'true';

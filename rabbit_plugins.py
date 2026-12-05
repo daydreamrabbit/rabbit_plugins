@@ -63,7 +63,7 @@ from flask import g, has_request_context, request, session
 from plugins.metadata.base import BaseMetadataProvider
 from .provider_search import SOURCE_KINDS, SOURCE_LABELS, NOVEL_GENRES, search_novelpia_author, search as search_additional_provider
 
-PLUGIN_VERSION = '5.1.32'
+PLUGIN_VERSION = '5.1.33'
 REQUIRED_CORE_COMMIT = '9ba7c93'
 SERIES_TYPES_BY_LIBRARY = {
     'manga': {'manga', 'manhwa', 'manhua', 'oel'},
@@ -7129,6 +7129,20 @@ class RabbitPluginsMetadataProvider(BaseMetadataProvider):
             (book_id, *libraries))
         if not target or not visible(target):
             return {'success': False, 'error': '도서를 찾을 수 없거나 접근 권한이 없습니다.'}
+        expected_series_name = unicodedata.normalize(
+            'NFKC', str(request.args.get('expected_series_name') or '')).strip()
+        target_series_name = unicodedata.normalize(
+            'NFKC', str(target.get('series_name') or '')).strip()
+        if expected_series_name and expected_series_name != target_series_name:
+            return {'success': False, 'error': '요청한 작품과 다른 시리즈의 데이터입니다.'}
+        expected_library_id = str(request.args.get('expected_library_id') or '').strip()
+        if expected_library_id:
+            try:
+                expected_library_id = int(expected_library_id)
+            except (TypeError, ValueError):
+                return {'success': False, 'error': '요청한 서재 정보가 올바르지 않습니다.'}
+            if expected_library_id != int(target.get('library_id') or 0):
+                return {'success': False, 'error': '요청한 작품과 다른 서재의 데이터입니다.'}
         # The scanner has already imported Kavita/ComicInfo series titles into
         # the books row. Do not reopen the selected archive during a detail API
         # request just to recover a value that was not persisted.
