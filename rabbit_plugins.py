@@ -63,7 +63,7 @@ from flask import g, has_request_context, request, session
 from plugins.metadata.base import BaseMetadataProvider
 from .provider_search import SOURCE_KINDS, SOURCE_LABELS, NOVEL_GENRES, search_novelpia_author, search as search_additional_provider
 
-PLUGIN_VERSION = '5.1.30'
+PLUGIN_VERSION = '5.1.31'
 REQUIRED_CORE_COMMIT = '9ba7c93'
 SERIES_TYPES_BY_LIBRARY = {
     'manga': {'manga', 'manhwa', 'manhua', 'oel'},
@@ -1723,6 +1723,92 @@ def _fallback_effective_level(row):
     """Use books_lv when an older core has no ContentRatingService contract."""
     level = _parse_rating_level(row.get('books_lv'))
     return 18 if level is None else level
+
+
+def _home_rating_group_dir(path, file_format):
+    from repositories.rated_series_page import _dir
+    return _dir(path, file_format)
+
+
+def _home_rating_visible_series(db_type, rows, max_rating):
+    """Batch the core series-rating check for one recent-books page.
+
+    The dashboard only needs a small set of recent candidates. Reuse the core
+    rating expressions to check those series in one query instead of repeating
+    per-book permission lookups for every candidate.
+    """
+    if not rows:
+        return set()
+    try:
+        import database
+        from repositories.rated_series_page import (
+            _dir, _has_pending_delete_column, _rating_expressions,
+        )
+    except ImportError:
+        return None
+
+    candidates = set()
+    for row in rows:
+        try:
+            library_id = int(row.get('library_id'))
+        except (TypeError, ValueError):
+            continue
+        series_name = row.get('series_name') or '기타 단행본'
+        group_dir = _dir(row.get('file_path'), row.get('file_format'))
+        candidates.add((library_id, series_name, group_dir))
+    if not candidates:
+        return set()
+
+    conn = None
+    try:
+        conn = database.get_connection(db_type)
+        level_expr, directory_expr, rating_params = _rating_expressions(conn)
+        candidate_values = []
+        params = []
+        for index, (library_id, series_name, group_dir) in enumerate(sorted(candidates)):
+            candidate_values.append(
+                'SELECT ? AS library_id, ? AS group_name, ? AS group_dir'
+                if index == 0 else 'SELECT ?, ?, ?'
+            )
+            params.extend((library_id, series_name, group_dir))
+
+        pending_delete = (
+            'COALESCE(l.pending_delete, 0)=0'
+            if _has_pending_delete_column(conn, db_type) else '1=1'
+        )
+        sql = f"""WITH candidates(library_id, group_name, group_dir) AS (
+                {' UNION ALL '.join(candidate_values)}
+            ), series_ratings AS (
+                SELECT c.library_id, c.group_name, c.group_dir,
+                       MAX({level_expr}) AS series_level
+                FROM candidates c
+                JOIN books b
+                  ON b.library_id=c.library_id
+                 AND COALESCE(NULLIF(b.series_name,''),'기타 단행본')=c.group_name
+                 AND ({directory_expr})=c.group_dir
+                LEFT JOIN libraries l ON l.id=b.library_id
+                WHERE (b.is_deleted=0 OR b.is_deleted IS NULL)
+                  AND {pending_delete}
+                GROUP BY c.library_id, c.group_name, c.group_dir
+            )
+            SELECT library_id, group_name, group_dir
+            FROM series_ratings
+            WHERE series_level <= ?"""
+        params.extend(rating_params)
+        params.append(int(max_rating))
+        cursor = conn.cursor()
+        cursor.execute(sql, tuple(params))
+        return {
+            (int(row['library_id']), row['group_name'], row['group_dir'])
+            for row in cursor.fetchall()
+        }
+    except Exception as error:
+        print('[Rabbit widget] 묶음 연령등급 확인 실패, 기존 권한 확인으로 전환: '
+              f'{type(error).__name__}: {error}')
+        return None
+    finally:
+        if conn is not None:
+            conn.close()
 
 
 def _load_core_dependencies():
@@ -6858,9 +6944,12 @@ class RabbitPluginsMetadataProvider(BaseMetadataProvider):
         if not isinstance(sections, list):
             sections = []
 
-        from services.category_service import CategoryService
-        libraries = CategoryService.get_libraries(
-            db_type, user_id=session['user_id'], role=session.get('role'))
+        from repositories import CategoryRepository
+        if session.get('role') == 'admin':
+            libraries = CategoryRepository.get_all_libraries(db_type)
+        else:
+            libraries = CategoryRepository.get_libraries_by_user_permissions(
+                db_type, session['user_id'])
         available = {str(library['id']): library for library in libraries}
         selected = []
         seen = set()
@@ -6904,7 +6993,7 @@ class RabbitPluginsMetadataProvider(BaseMetadataProvider):
         items = []
         query = (
             'SELECT id, library_id, title, title_alias, series_name, series_alias, author, publisher, '
-            'cover_image, cover_updated_at, file_format, total_pages, created_at, books_lv, genre, tags FROM books '
+            'cover_image, cover_updated_at, file_path, file_format, total_pages, created_at, books_lv, genre, tags FROM books '
             'WHERE library_id = ? AND COALESCE(is_deleted, 0) = 0 '
             'ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?'
         )
@@ -6913,13 +7002,25 @@ class RabbitPluginsMetadataProvider(BaseMetadataProvider):
             by_series = {}
             for offset in range(0, 1000, 100):
                 rows = gateway.fetch_all(query, (library_id, 100, offset))
+                batch_visible = _home_rating_visible_series(db_type, rows, max_rating)
                 for row in rows:
                     series_name = str(row.get('series_name') or '').strip()
                     key = series_name or f"__single__:{row['id']}"
-                    # A selected series already has its newest authorized book.
-                    # Do not repeat the full-series permission query for every
-                    # remaining volume. Denied candidates are NOT cached here.
-                    if key in by_series or not visible(row):
+                    if key in by_series:
+                        continue
+                    if batch_visible is not None:
+                        try:
+                            rating_key = (
+                                int(row.get('library_id')),
+                                row.get('series_name') or '기타 단행본',
+                                _home_rating_group_dir(row.get('file_path'), row.get('file_format')),
+                            )
+                        except (TypeError, ValueError):
+                            continue
+                        allowed = rating_key in batch_visible
+                    else:
+                        allowed = visible(row)
+                    if not allowed:
                         continue
                     by_series.setdefault(key, row)
                     if len(by_series) >= item_limit:
